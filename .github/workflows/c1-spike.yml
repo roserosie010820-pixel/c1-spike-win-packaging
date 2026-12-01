@@ -1,0 +1,143 @@
+name: C1 spike — Python 3.14 embedded packaging
+# C1 spike (B1-0 gate): verify Python 3.14 embedded packaging of Windows-MCP
+# on a clean Windows runner. Three options, each recorded pass/fail:
+#   A PyInstaller onefile / B Nuitka onefile / C embeddable interpreter
+# Results are committed back to results/spike-results.md (with [skip ci])
+# so they can be read without Actions API access. Artifacts hold the logs.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  spike:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Clone Windows-MCP at pinned commit 10c2564
+        run: |
+          git clone https://github.com/CursorTouch/Windows-MCP.git upstream
+          git -C upstream checkout 10c2564cc8c3f27e0f753050839c165c036f1667
+          git -C upstream rev-parse HEAD
+          git -C upstream log -1 --oneline
+
+      - name: Install deps from source (NO pywin32 postinstall yet)
+        run: |
+          python --version
+          pip install --upgrade pip
+          pip install -e ./upstream
+          python scripts/spike_check.py
+
+      - name: Postinstall check (only if win32api import failed above)
+        if: failure()
+        run: |
+          python Scripts/pywin32_postinstall.py -install
+          python scripts/spike_check.py
+
+      - name: Option A — PyInstaller onefile
+        id: opt_a
+        continue-on-error: true
+        run: |
+          pip install pyinstaller
+          pyinstaller --onefile --noconfirm --clean --name winmcp-spike --paths upstream/src scripts/server_main.py
+          if (Test-Path dist/winmcp-spike.exe) { (Get-Item dist/winmcp-spike.exe).Length } else { throw "PyInstaller produced no exe" }
+
+      - name: Option A — run checks on frozen exe
+        id: opt_a_check
+        if: steps.opt_a.outcome == 'success'
+        continue-on-error: true
+        run: |
+          $t = Measure-Command { dist/winmcp-spike.exe --help }
+          "FIRST_START_MS: $($t.TotalMilliseconds)"
+          dist/winmcp-spike.exe --help | Select-Object -First 20
+          python scripts/supervisor_check.py dist/winmcp-spike.exe
+          (Get-Item dist/winmcp-spike.exe).Length | Out-File -FilePath a-size.txt
+
+      - name: Option A retry — PyInstaller with --collect-all
+        id: opt_a_retry
+        if: steps.opt_a.outcome != 'success' || steps.opt_a_check.outcome != 'success'
+        continue-on-error: true
+        run: |
+          pyinstaller --onefile --noconfirm --clean --name winmcp-spike --paths upstream/src --collect-all windows_mcp scripts/server_main.py
+          dist/winmcp-spike.exe --help | Select-Object -First 20
+          python scripts/supervisor_check.py dist/winmcp-spike.exe
+
+      - name: Option B — Nuitka onefile
+        id: opt_b
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          pip install nuitka
+          python -m nuitka --onefile --standalone --output-dir=build-nuitka --output-filename=winmcp-spike-nuitka.exe --include-package=windows_mcp scripts/server_main.py
+          if (Test-Path build-nuitka/winmcp-spike-nuitka.exe) { (Get-Item build-nuitka/winmcp-spike-nuitka.exe).Length } else { throw "Nuitka produced no exe" }
+
+      - name: Option B — run checks on Nuitka exe
+        id: opt_b_check
+        if: steps.opt_b.outcome == 'success'
+        continue-on-error: true
+        run: |
+          $t = Measure-Command { build-nuitka/winmcp-spike-nuitka.exe --help }
+          "FIRST_START_MS: $($t.TotalMilliseconds)"
+          build-nuitka/winmcp-spike-nuitka.exe --help | Select-Object -First 20
+          python scripts/supervisor_check.py build-nuitka/winmcp-spike-nuitka.exe
+
+      - name: Option C — embeddable interpreter 3.14.0
+        id: opt_c
+        continue-on-error: true
+        run: |
+          Invoke-WebRequest -Uri https://www.python.org/ftp/python/3.14.0/python-3.14.0-embed-amd64.zip -OutFile embed.zip
+          New-Item -ItemType Directory -Force -Path embed | Out-Null
+          Expand-Archive embed.zip -DestinationPath embed -Force
+          Invoke-WebRequest -Uri https://bootstrap.pypa.io/get-pip.py -OutFile get-pip.py
+          embed/python.exe get-pip.py
+          Get-Content embed/python314._pth
+          Add-Content embed/python314._pth "Lib/site-packages"
+          Add-Content embed/python314._pth "import site"
+          embed/python.exe -m pip install --target embed/Lib/site-packages ./upstream
+          embed/python.exe scripts/spike_check.py
+          embed/python.exe scripts/server_main.py --help | Select-Object -First 20
+
+      - name: Write results file
+        if: always()
+        run: |
+          New-Item -ItemType Directory -Force -Path results | Out-Null
+          @"
+          # C1 spike results (GitHub Actions, windows-latest)
+          - run: $env:GITHUB_RUN_ID / $env:GITHUB_SHA
+          - runner OS: $env:RUNNER_OS
+          - python: $(python --version)
+          - Option A PyInstaller build: ${{ steps.opt_a.outcome }} ; checks: ${{ steps.opt_a_check.outcome }} ; retry: ${{ steps.opt_a_retry.outcome }}
+          - Option B Nuitka build: ${{ steps.opt_b.outcome }} ; checks: ${{ steps.opt_b_check.outcome }}
+          - Option C embeddable: ${{ steps.opt_c.outcome }}
+          - exe sizes (bytes): PyInstaller $(if (Test-Path dist/winmcp-spike.exe) { (Get-Item dist/winmcp-spike.exe).Length } else { 'n/a' }) ; Nuitka $(if (Test-Path build-nuitka/winmcp-spike-nuitka.exe) { (Get-Item build-nuitka/winmcp-spike-nuitka.exe).Length } else { 'n/a' })
+          "@ | Out-File -FilePath results/spike-results.md -Encoding utf8
+          Get-Content results/spike-results.md
+
+      - name: Upload artifacts (logs + built exes)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c1-spike-outputs
+          path: |
+            results/
+            dist/
+            build-nuitka/
+            embed/
+          if-no-files-found: warn
+
+      - name: Commit results back [skip ci]
+        if: always()
+        run: |
+          git config user.name "c1-spike-bot"
+          git config user.email "c1-spike-bot@users.noreply.github.com"
+          git add results/spike-results.md
+          git diff --cached --quiet || git commit -m "C1 spike results run $env:GITHUB_RUN_ID [skip ci]"
+          git push
